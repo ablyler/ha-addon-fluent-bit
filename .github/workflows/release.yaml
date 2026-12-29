@@ -1,10 +1,17 @@
 name: "Release"
 
+concurrency:
+  group: release-${{ github.event.release.tag_name || github.run_id }}
+  cancel-in-progress: false
+
 on:
   push:
     branches:
       - "beta"
       - "alpha"
+  release:
+    types:
+      - published
   workflow_dispatch:
     inputs:
       draft:
@@ -24,14 +31,23 @@ on:
 env:
   TARGET: "fluent-bit"
 
+permissions:
+  contents: read
+
 jobs:
   publish:
     name: "Publish"
+    if: github.event_name != 'release'
     runs-on: ubuntu-latest
     permissions:
       contents: write
       issues: write
       pull-requests: write
+    outputs:
+      released: ${{ steps.result.outputs.released }}
+      tag: ${{ steps.result.outputs.tag }}
+      version: ${{ steps.result.outputs.version }}
+      commit: ${{ steps.result.outputs.commit }}
     steps:
       - name: "Checkout the repository"
         uses: actions/checkout@v7
@@ -41,7 +57,11 @@ jobs:
       - name: "Setup node"
         uses: actions/setup-node@v7
         with:
-          node-version: lts/*
+          node-version: "24"
+
+      - name: "Record pre-release commit"
+        id: before
+        run: echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: "Release Package 📦"
         run: corepack enable && pnpm dlx @jcwillox/semantic-release-config
@@ -53,3 +73,356 @@ jobs:
           SEMANTIC_RELEASE_CMD_GENERATE_NOTES: "yq -i '.version = \"${nextRelease.version}\"' ${{ env.TARGET }}/config.json"
           SEMANTIC_RELEASE_GIT_ASSETS: '["${{ env.TARGET }}/CHANGELOG.md", "${{ env.TARGET }}/config.json"]'
           SEMANTIC_RELEASE_GIT_MESSAGE: "release: ${nextRelease.version} [skip ci]\n\n${nextRelease.notes}"
+
+      - name: "Capture confirmed release"
+        id: result
+        if: github.ref_name == github.event.repository.default_branch && !inputs.draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          BEFORE_SHA: ${{ steps.before.outputs.sha }}
+        run: |
+          after_sha=$(git rev-parse HEAD)
+          if [[ "${after_sha}" == "${BEFORE_SHA}" ]]; then
+            echo "released=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          version=$(jq -r '.version' "${TARGET}/config.json")
+          tag="v${version}"
+          encoded_tag=$(jq -rn --arg tag "${tag}" '$tag | @uri')
+          ref_json=$(gh api "repos/${REPO}/git/ref/tags/${encoded_tag}")
+          obj_type=$(jq -r '.object.type' <<< "${ref_json}")
+          obj_sha=$(jq -r '.object.sha' <<< "${ref_json}")
+          while [[ "${obj_type}" == "tag" ]]; do
+            ref_json=$(gh api "repos/${REPO}/git/tags/${obj_sha}")
+            obj_type=$(jq -r '.object.type' <<< "${ref_json}")
+            obj_sha=$(jq -r '.object.sha' <<< "${ref_json}")
+          done
+          if [[ "${obj_type}" != "commit" || "${obj_sha}" != "${after_sha}" ]]; then
+            echo "::error::Tag ${tag} resolved to ${obj_sha} (${obj_type}), expected release commit ${after_sha}"
+            exit 1
+          fi
+          release_json=$(gh api "repos/${REPO}/releases/tags/${encoded_tag}")
+          if [[ "$(jq -r '.draft' <<< "${release_json}")" != "false" || "$(jq -r '.prerelease' <<< "${release_json}")" != "false" ]]; then
+            echo "released=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          {
+            echo "released=true"
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "commit=${after_sha}"
+          } >> "$GITHUB_OUTPUT"
+
+  prepare:
+    name: "Prepare release build"
+    needs: publish
+    if: >-
+      !cancelled() && (
+        needs.publish.outputs.released == 'true' ||
+        (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease)
+      )
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      commit: ${{ steps.verify_tag.outputs.commit }}
+      tag: ${{ steps.verify_tag.outputs.tag }}
+      version: ${{ steps.normalize.outputs.version }}
+      name: ${{ steps.normalize.outputs.name }}
+      description: ${{ steps.normalize.outputs.description }}
+      architectures: ${{ steps.info.outputs.architectures }}
+      registry_prefix: ${{ steps.normalize.outputs.registry_prefix }}
+      image_name: ${{ steps.normalize.outputs.image_name }}
+      build_matrix: ${{ steps.matrix.outputs.matrix }}
+    steps:
+      - name: "Verify peeled tag resolves to exact commit"
+        id: verify_tag
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.publish.outputs.tag || github.event.release.tag_name }}
+          COMMIT: ${{ needs.publish.outputs.commit || github.sha }}
+        run: |
+          if [[ -z "${TAG}" || ! "${COMMIT}" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "::error::Invalid release tag '${TAG}' or commit '${COMMIT}'"
+            exit 1
+          fi
+          encoded_tag=$(jq -rn --arg tag "${TAG}" '$tag | @uri')
+          ref_json=$(gh api "repos/${REPO}/git/ref/tags/${encoded_tag}")
+          obj_type=$(jq -r '.object.type' <<< "${ref_json}")
+          obj_sha=$(jq -r '.object.sha' <<< "${ref_json}")
+          while [[ "${obj_type}" == "tag" ]]; do
+            ref_json=$(gh api "repos/${REPO}/git/tags/${obj_sha}")
+            obj_type=$(jq -r '.object.type' <<< "${ref_json}")
+            obj_sha=$(jq -r '.object.sha' <<< "${ref_json}")
+          done
+          if [[ "${obj_type}" != "commit" || "${obj_sha}" != "${COMMIT}" ]]; then
+            echo "::error::Tag ${TAG} points to ${obj_sha} (${obj_type}), expected exact commit ${COMMIT}"
+            exit 1
+          fi
+          {
+            echo "tag=${TAG}"
+            echo "commit=${COMMIT}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: "Check out exact release commit"
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.verify_tag.outputs.commit }}
+          persist-credentials: false
+
+      - name: "Get add-on information"
+        id: info
+        uses: home-assistant/actions/helpers/info@master
+        with:
+          path: "./${{ env.TARGET }}"
+
+      - name: "Verify and normalize add-on metadata"
+        id: normalize
+        env:
+          IMAGE: ${{ fromJSON(steps.info.outputs.image) }}
+          VERSION: ${{ fromJSON(steps.info.outputs.version) }}
+          NAME: ${{ fromJSON(steps.info.outputs.name) }}
+          DESCRIPTION: ${{ fromJSON(steps.info.outputs.description) }}
+          EXPECTED_TAG: ${{ steps.verify_tag.outputs.tag }}
+          EXPECTED_VERSION: ${{ needs.publish.outputs.version }}
+        run: |
+          if [[ "${EXPECTED_TAG}" != "v${VERSION}" && "${EXPECTED_TAG}" != "${VERSION}" ]]; then
+            echo "::error::Release tag ${EXPECTED_TAG} does not match config.json version ${VERSION}"
+            exit 1
+          fi
+          if [[ -n "${EXPECTED_VERSION}" && "${EXPECTED_VERSION}" != "${VERSION}" ]]; then
+            echo "::error::Release version ${EXPECTED_VERSION} does not match config.json version ${VERSION}"
+            exit 1
+          fi
+          image_name="${IMAGE##*/}"
+          image_name="${image_name#\{arch\}-}"
+          {
+            echo "image_name=${image_name}"
+            echo "registry_prefix=${IMAGE%/*}"
+            echo "version=${VERSION}"
+            echo "name=${NAME}"
+            echo "description=${DESCRIPTION}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: "Prepare build matrix"
+        id: matrix
+        uses: home-assistant/builder/actions/prepare-multi-arch-matrix@2026.09.0
+        with:
+          architectures: ${{ steps.info.outputs.architectures }}
+          image-name: ${{ steps.normalize.outputs.image_name }}
+          registry-prefix: ${{ steps.normalize.outputs.registry_prefix }}
+
+  stage:
+    name: "Stage and sign ${{ matrix.arch }} image"
+    needs: prepare
+    if: "!cancelled() && needs.prepare.result == 'success'"
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.prepare.outputs.build_matrix) }}
+    permissions:
+      contents: read
+      packages: write
+      id-token: write
+    steps:
+      - name: "Check out exact release commit"
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+          persist-credentials: false
+
+      - name: "Build and sign staged image"
+        id: build
+        uses: home-assistant/builder/actions/build-image@2026.09.0
+        with:
+          arch: ${{ matrix.arch }}
+          container-registry-password: ${{ secrets.GITHUB_TOKEN }}
+          context: "./${{ env.TARGET }}"
+          image: ${{ matrix.image }}
+          image-tags: stage-${{ github.run_id }}-${{ github.run_attempt }}
+          labels: |
+            io.hass.type=addon
+            io.hass.name=${{ needs.prepare.outputs.name }}
+            io.hass.description=${{ needs.prepare.outputs.description }}
+          push: "true"
+          version: ${{ needs.prepare.outputs.version }}
+
+      - name: "Verify signed staged digest"
+        uses: home-assistant/builder/actions/cosign-verify@2026.09.0
+        with:
+          image: ${{ matrix.image }}@${{ steps.build.outputs.digest }}
+          cosign-identity: ^https://github\.com/${{ github.repository }}/\.github/workflows/release\.yaml@refs/(heads/${{ github.event.repository.default_branch }}|tags/.+)$
+          allow-failure: false
+
+      - name: "Record staged digest"
+        env:
+          ARCH: ${{ matrix.arch }}
+          IMAGE: ${{ matrix.image }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          if [[ ! "${DIGEST}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::Invalid staged digest for ${IMAGE}: '${DIGEST}'"
+            exit 1
+          fi
+          jq -nc \
+            --arg arch "${ARCH}" \
+            --arg image "${IMAGE}" \
+            --arg version "${VERSION}" \
+            --arg digest "${DIGEST}" \
+            '{arch: $arch, image: $image, version: $version, digest: $digest}' \
+            > "${RUNNER_TEMP}/staged-digest-${ARCH}.json"
+
+      - name: "Upload staged digest artifact"
+        uses: actions/upload-artifact@v7
+        with:
+          name: staged-digest-${{ matrix.arch }}
+          path: ${{ runner.temp }}/staged-digest-${{ matrix.arch }}.json
+          overwrite: true
+          if-no-files-found: error
+
+  promote:
+    name: "Promote verified digests to version tags"
+    needs: [prepare, stage]
+    if: "!cancelled() && needs.prepare.result == 'success' && needs.stage.result == 'success'"
+    runs-on: ubuntu-latest
+    concurrency:
+      group: release-promote
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - name: "Download staged digest artifacts"
+        uses: actions/download-artifact@v8
+        with:
+          pattern: staged-digest-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/digests
+
+      - name: "Login to GitHub Container Registry"
+        uses: docker/login-action@v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.repository_owner }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: "Set up Docker Buildx"
+        uses: docker/setup-buildx-action@v4.4.1
+
+      - name: "Install Cosign"
+        uses: sigstore/cosign-installer@v4.1.4
+
+      - name: "Verify and promote version tags"
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ needs.prepare.outputs.tag }}
+          COMMIT: ${{ needs.prepare.outputs.commit }}
+          ARCHITECTURES: ${{ needs.prepare.outputs.architectures }}
+          REGISTRY_PREFIX: ${{ needs.prepare.outputs.registry_prefix }}
+          IMAGE_NAME: ${{ needs.prepare.outputs.image_name }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          DIGEST_DIR: ${{ runner.temp }}/digests
+          COSIGN_IDENTITY: ^https://github\.com/${{ github.repository }}/\.github/workflows/release\.yaml@refs/(heads/${{ github.event.repository.default_branch }}|tags/.+)$
+          COSIGN_ISSUER: https://token.actions.githubusercontent.com
+        run: |
+          verify_signed() {
+            local ref="$1"
+            for i in 1 2 3 4 5; do
+              if cosign verify \
+                --certificate-identity-regexp "${COSIGN_IDENTITY}" \
+                --certificate-oidc-issuer-regexp "${COSIGN_ISSUER}" \
+                "${ref}"; then
+                return 0
+              fi
+              sleep $((2 ** i))
+            done
+            echo "::error::Cosign signature verification failed for ${ref}"
+            return 1
+          }
+
+          encoded_tag=$(jq -rn --arg tag "${TAG}" '$tag | @uri')
+          ref_json=$(gh api "repos/${REPO}/git/ref/tags/${encoded_tag}")
+          obj_type=$(jq -r '.object.type' <<< "${ref_json}")
+          obj_sha=$(jq -r '.object.sha' <<< "${ref_json}")
+          while [[ "${obj_type}" == "tag" ]]; do
+            ref_json=$(gh api "repos/${REPO}/git/tags/${obj_sha}")
+            obj_type=$(jq -r '.object.type' <<< "${ref_json}")
+            obj_sha=$(jq -r '.object.sha' <<< "${ref_json}")
+          done
+          if [[ "${obj_type}" != "commit" || "${obj_sha}" != "${COMMIT}" ]]; then
+            echo "::error::Tag ${TAG} moved to ${obj_sha} (${obj_type}), expected ${COMMIT}"
+            exit 1
+          fi
+
+          mapfile -t archs < <(jq -r '.[]' <<< "${ARCHITECTURES}")
+          if [[ ${#archs[@]} -eq 0 ]]; then
+            echo "::error::No architectures to promote"
+            exit 1
+          fi
+
+          declare -A digests need_promote
+          for arch in "${archs[@]}"; do
+            file="${DIGEST_DIR}/staged-digest-${arch}.json"
+            if [[ ! -f "${file}" ]]; then
+              echo "::error::Missing staged digest artifact for ${arch}"
+              exit 1
+            fi
+            expected_image="${REGISTRY_PREFIX}/${arch}-${IMAGE_NAME}"
+            art_arch=$(jq -r '.arch // empty' "${file}")
+            art_image=$(jq -r '.image // empty' "${file}")
+            art_version=$(jq -r '.version // empty' "${file}")
+            digest=$(jq -r '.digest // empty' "${file}")
+            if [[ "${art_arch}" != "${arch}" || "${art_image}" != "${expected_image}" || "${art_version}" != "${VERSION}" || ! "${digest}" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+              echo "::error::Invalid staged digest artifact for ${arch}"
+              exit 1
+            fi
+
+            verify_signed "${expected_image}@${digest}"
+            digests["${arch}"]="${digest}"
+
+            if inspect_out=$(docker buildx imagetools inspect --format '{{json .Manifest.Digest}}' "${expected_image}:${VERSION}" 2>&1); then
+              existing_digest=$(jq -r '.' <<< "${inspect_out}")
+              if [[ "${existing_digest}" == "${digest}" ]]; then
+                echo "Tag ${expected_image}:${VERSION} already matches verified digest ${digest}"
+                need_promote["${arch}"]="false"
+              else
+                echo "::error::Conflicting existing tag ${expected_image}:${VERSION} has digest ${existing_digest}, expected ${digest}"
+                exit 1
+              fi
+            elif [[ "${inspect_out}" == *"not found"* || "${inspect_out}" == *"manifest unknown"* || "${inspect_out}" == *"MANIFEST_UNKNOWN"* ]]; then
+              need_promote["${arch}"]="true"
+            else
+              printf '%s\n' "${inspect_out}" >&2
+              echo "::error::Could not inspect ${expected_image}:${VERSION}"
+              exit 1
+            fi
+          done
+
+          metadata_file="$(mktemp)"
+          trap 'rm -f "${metadata_file}"' EXIT
+
+          for arch in "${archs[@]}"; do
+            if [[ "${need_promote[${arch}]}" != "true" ]]; then
+              continue
+            fi
+            image="${REGISTRY_PREFIX}/${arch}-${IMAGE_NAME}"
+            digest="${digests[${arch}]}"
+            docker buildx imagetools create \
+              --prefer-index=false \
+              --metadata-file "${metadata_file}" \
+              --tag "${image}:${VERSION}" \
+              "${image}@${digest}"
+            promoted=$(jq -r '.["containerimage.descriptor"].digest' "${metadata_file}")
+            if [[ "${promoted}" != "${digest}" ]]; then
+              echo "::error::Promoted digest ${promoted} != verified digest ${digest} for ${image}"
+              exit 1
+            fi
+          done
+
+          for arch in "${archs[@]}"; do
+            verify_signed "${REGISTRY_PREFIX}/${arch}-${IMAGE_NAME}:${VERSION}"
+          done

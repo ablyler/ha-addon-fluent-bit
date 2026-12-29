@@ -1,10 +1,8 @@
 name: Builder
 
-env:
-  BUILD_ARGS: "--test"
-
 concurrency:
-  group: queue
+  group: builder-validate-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 on:
   push:
@@ -13,78 +11,83 @@ on:
   pull_request:
     branches:
       - main
-  workflow_run:
-    workflows:
-      - Release
-    types:
-      - completed
+
+permissions:
+  contents: read
 
 jobs:
   init:
     runs-on: ubuntu-latest
     name: Initialize builds
+    outputs:
+      build_matrix: ${{ steps.matrix.outputs.matrix }}
+      image_name: ${{ steps.normalize.outputs.image_name }}
+      version: ${{ steps.normalize.outputs.version }}
+      name: ${{ steps.normalize.outputs.name }}
+      description: ${{ steps.normalize.outputs.description }}
     steps:
       - name: Check out the repository
-        uses: actions/checkout@v7.0.1
-
-  build:
-    needs: init
-    runs-on: ubuntu-latest
-    name: Build ${{ matrix.arch }} ${{ matrix.addon }} add-on
-    strategy:
-      matrix:
-        addon: ["fluent-bit"]
-        arch: ["aarch64", "amd64", "armhf", "armv7", "i386"]
-    permissions:
-      contents: read
-      packages: write
-      id-token: write
-
-    steps:
-      - name: Check out repository
         uses: actions/checkout@v7.0.1
 
       - name: Get information
         id: info
         uses: home-assistant/actions/helpers/info@master
         with:
-          path: "./${{ matrix.addon }}"
+          path: "./fluent-bit"
 
-      - name: Check if add-on should be built
-        id: check
+      - name: Normalize add-on information
+        id: normalize
+        env:
+          IMAGE: ${{ fromJSON(steps.info.outputs.image) }}
+          VERSION: ${{ fromJSON(steps.info.outputs.version) }}
+          NAME: ${{ fromJSON(steps.info.outputs.name) }}
+          DESCRIPTION: ${{ fromJSON(steps.info.outputs.description) }}
         run: |
-          if [[ "${{ steps.info.outputs.image }}" == "null" ]]; then
-            echo "Image property is not defined, skipping build"
-            echo "build_arch=false" >> $GITHUB_OUTPUT;
-          elif [[ "${{ steps.info.outputs.architectures }}" =~ ${{ matrix.arch }} ]]; then
-            echo "build_arch=true" >> $GITHUB_OUTPUT;
-            echo "image=$(echo ${{ steps.info.outputs.image }} | cut -d'/' -f3)" >> $GITHUB_OUTPUT;
-            if [[ "${{ github.event_name }}" == "workflow_run" ]]; then
-                echo "BUILD_ARGS=" >> $GITHUB_ENV;
-            fi
-          else
-            echo "${{ matrix.arch }} is not a valid arch for ${{ matrix.addon }}, skipping build";
-            echo "build_arch=false" >> $GITHUB_OUTPUT;
-          fi
+          image_name="${IMAGE##*/}"
+          image_name="${image_name#\{arch\}-}"
+          {
+            echo "image_name=${image_name}"
+            echo "registry_prefix=${IMAGE%/*}"
+            echo "version=${VERSION}"
+            echo "name=${NAME}"
+            echo "description=${DESCRIPTION}"
+          } >> "$GITHUB_OUTPUT"
 
-      - name: Login to GitHub Container Registry
-        if: env.BUILD_ARGS != '--test'
-        uses: docker/login-action@v4.6.0
+      - name: Prepare build matrix
+        id: matrix
+        uses: home-assistant/builder/actions/prepare-multi-arch-matrix@2026.09.0
         with:
-          registry: ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
+          architectures: ${{ steps.info.outputs.architectures }}
+          image-name: ${{ steps.normalize.outputs.image_name }}
+          registry-prefix: ${{ steps.normalize.outputs.registry_prefix }}
 
-      - name: Build ${{ matrix.addon }} add-on
-        if: steps.check.outputs.build_arch == 'true'
-        uses: home-assistant/builder@2026.06.0
+  build:
+    needs: init
+    runs-on: ${{ matrix.os }}
+    name: Build ${{ matrix.arch }} fluent-bit add-on
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.init.outputs.build_matrix) }}
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v7.0.1
         with:
-          args: |
-            ${{ env.BUILD_ARGS }} \
-            --${{ matrix.arch }} \
-            --target /data/${{ matrix.addon }} \
-            --image "${{ steps.check.outputs.image }}" \
-            --docker-hub "ghcr.io/${{ github.repository_owner }}" \
-            --addon \
-            --version "${{ steps.info.outputs.version }}" \
-            --cosign
+          persist-credentials: false
+
+      - name: Build fluent-bit add-on
+        uses: home-assistant/builder/actions/build-image@2026.09.0
+        with:
+          arch: ${{ matrix.arch }}
+          container-registry-password: ${{ secrets.GITHUB_TOKEN }}
+          context: "./fluent-bit"
+          cosign: "false"
+          image: ${{ matrix.image }}
+          image-tags: ${{ needs.init.outputs.version }}
+          labels: |
+            io.hass.type=addon
+            io.hass.name=${{ needs.init.outputs.name }}
+            io.hass.description=${{ needs.init.outputs.description }}
+          push: "false"
+          version: ${{ needs.init.outputs.version }}

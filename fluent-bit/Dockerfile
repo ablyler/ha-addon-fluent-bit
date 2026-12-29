@@ -1,4 +1,4 @@
-FROM ghcr.io/hassio-addons/debian-base:9.3.0
+FROM ghcr.io/hassio-addons/debian-base:9.6.0
 
 RUN apt-get update -y && \
     apt-get install curl gpg --no-install-recommends -y
@@ -12,8 +12,8 @@ RUN . /etc/os-release && \
     export CODENAME=$( echo "${VERSION_CODENAME}" | tr '[:upper:]' '[:lower:]') && \
     echo "deb [signed-by=/usr/share/keyrings/fluentbit-keyring.gpg] https://packages.fluentbit.io/debian/${CODENAME} ${CODENAME} main" > /etc/apt/sources.list.d/fluentbit.list
 
-# renovate: release=bookworm depName=fluent-bit
-ENV FLUENTBIT_VERSION="5.1.1"
+# renovate: release=trixie depName=fluent-bit
+ENV FLUENTBIT_VERSION="5.2.2"
 
 # log out the version of fluent-bit that will be installed
 RUN echo "Fluent Bit version: ${FLUENTBIT_VERSION}"
